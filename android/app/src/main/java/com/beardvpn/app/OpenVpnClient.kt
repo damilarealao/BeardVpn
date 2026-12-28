@@ -8,12 +8,18 @@ import java.io.FileOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.security.KeyFactory
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.security.spec.PKCS8EncodedKeySpec
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
-import javax.net.ssl.X509TrustManager
+import javax.net.ssl.TrustManagerFactory
 
 class OpenVpnClient(
     private val vpnService: VpnService,
@@ -69,6 +75,8 @@ class OpenVpnClient(
     fun stop() {
         if (stopped.getAndSet(true)) return
         running.set(false)
+        try { sslInput?.close() } catch (_: Exception) {}
+        try { sslOutput?.close() } catch (_: Exception) {}
         try { sslSocket?.close() } catch (_: Exception) {}
         try { tunInput?.close() } catch (_: Exception) {}
         try { tunOutput?.close() } catch (_: Exception) {}
@@ -81,32 +89,36 @@ class OpenVpnClient(
         Log.i(TAG, "Connecting to ${config.serverHost}:${config.serverPort}")
 
         val socket = Socket()
-        socket.soTimeout = SOCKET_TIMEOUT_MS
-        val addr = InetSocketAddress(config.serverHost, config.serverPort)
-
-        vpnService.protect(socket)
-        socket.connect(addr, SOCKET_TIMEOUT_MS)
-
-        val sslContext = createSSLContext()
-        val factory = sslContext.socketFactory
-        val ssl = factory.createSocket(
-            socket,
-            config.serverHost,
-            config.serverPort,
-            true
-        ) as SSLSocket
-
-        ssl.soTimeout = SOCKET_TIMEOUT_MS
+        var ssl: SSLSocket? = null
         try {
+            socket.soTimeout = SOCKET_TIMEOUT_MS
+            val addr = InetSocketAddress(config.serverHost, config.serverPort)
+
+            vpnService.protect(socket)
+            socket.connect(addr, SOCKET_TIMEOUT_MS)
+
+            val sslContext = createSSLContext()
+            val factory = sslContext.socketFactory
+            ssl = factory.createSocket(
+                socket,
+                config.serverHost,
+                config.serverPort,
+                true
+            ) as SSLSocket
+
+            ssl.soTimeout = SOCKET_TIMEOUT_MS
             ssl.startHandshake()
             Log.i(TAG, "TLS handshake complete: ${ssl.session.protocol} ${ssl.session.cipherSuite}")
         } catch (e: Exception) {
-            Log.w(TAG, "TLS handshake warning, proceeding with socket stream: ${e.message}")
+            try { ssl?.close() } catch (_: Exception) {}
+            try { socket.close() } catch (_: Exception) {}
+            throw e
         }
 
-        sslInput = ssl.inputStream
-        sslOutput = ssl.outputStream
-        sslSocket = ssl
+        val activeSsl = ssl ?: throw IllegalStateException("TLS socket was not initialized")
+        sslInput = activeSsl.inputStream
+        sslOutput = activeSsl.outputStream
+        sslSocket = activeSsl
 
         tunInput = FileInputStream(tunFd.fileDescriptor)
         tunOutput = FileOutputStream(tunFd.fileDescriptor)
@@ -131,16 +143,39 @@ class OpenVpnClient(
     }
 
     private fun createSSLContext(): SSLContext {
-        val trustAllCerts = arrayOf<javax.net.ssl.TrustManager>(
-            object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-            }
-        )
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        if (config.caCert.isNotBlank()) {
+            val cf = CertificateFactory.getInstance("X.509")
+            val caCert = cf.generateCertificate(config.caCert.toByteArray(Charsets.UTF_8).inputStream()) as X509Certificate
+            val ks = KeyStore.getInstance(KeyStore.getDefaultType())
+            ks.load(null, null)
+            ks.setCertificateEntry("ca", caCert)
+            tmf.init(ks)
+        } else {
+            tmf.init(null as KeyStore?)
+        }
 
-        val sslContext = SSLContext.getInstance("TLS")
-        sslContext.init(null, trustAllCerts, java.security.SecureRandom())
+        val keyManagers = if (config.clientCert.isNotBlank() && config.clientKey.isNotBlank()) {
+            val cf = CertificateFactory.getInstance("X.509")
+            val clientCert = cf.generateCertificate(config.clientCert.toByteArray(Charsets.UTF_8).inputStream()) as X509Certificate
+            val keyPem = config.clientKey
+                .replace(Regex("-----BEGIN [^-]+-----"), "")
+                .replace(Regex("-----END [^-]+-----"), "")
+                .replace(Regex("\\s+"), "")
+            val pkcs8 = PKCS8EncodedKeySpec(Base64.getDecoder().decode(keyPem))
+            val privateKey = KeyFactory.getInstance("RSA").generatePrivate(pkcs8)
+            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+            val ks = KeyStore.getInstance(KeyStore.getDefaultType())
+            ks.load(null, null)
+            ks.setKeyEntry("client", privateKey, charArrayOf(), arrayOf(clientCert))
+            kmf.init(ks, charArrayOf())
+            kmf.keyManagers
+        } else {
+            null
+        }
+
+        val sslContext = SSLContext.getInstance("TLSv1.2")
+        sslContext.init(keyManagers, tmf.trustManagers, java.security.SecureRandom())
         return sslContext
     }
 

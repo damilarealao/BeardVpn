@@ -72,6 +72,7 @@ class VPNModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMod
             if (prepareIntent != null) {
                 val activity = reactApplicationContext.currentActivity
                 if (activity != null) {
+                    pendingPromise?.reject("VPN_CANCELLED", "Superseded by a new connect request")
                     pendingPromise = promise
                     pendingConfig = Triple(serverIp, ovpnConfig, dns)
                     activity.startActivityForResult(prepareIntent, VPN_PERMISSION_REQUEST)
@@ -94,10 +95,11 @@ class VPNModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMod
             pendingPromise = null
             pendingConfig = null
 
+            if (promise == null) return
             if (resultCode == Activity.RESULT_OK && config != null) {
-                startVpnService(config.first, config.second, config.third, promise!!)
+                startVpnService(config.first, config.second, config.third, promise)
             } else {
-                promise?.reject("VPN_PERMISSION", "VPN permission denied by user")
+                promise.reject("VPN_PERMISSION", "VPN permission denied by user")
             }
         }
     }
@@ -105,19 +107,23 @@ class VPNModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMod
     override fun onNewIntent(intent: Intent) {}
 
     private fun startVpnService(serverIp: String, ovpnConfig: String, dns: String, promise: Promise) {
-        val intent = Intent(reactApplicationContext, BeardVpnService::class.java).apply {
-            action = BeardVpnService.ACTION_CONNECT
-            putExtra("serverIp", serverIp)
-            putExtra("ovpnConfig", ovpnConfig)
-            putExtra("dns", dns)
+        try {
+            val intent = Intent(reactApplicationContext, BeardVpnService::class.java).apply {
+                action = BeardVpnService.ACTION_CONNECT
+                putExtra("serverIp", serverIp)
+                putExtra("ovpnConfig", ovpnConfig)
+                putExtra("dns", dns)
+            }
+            reactApplicationContext.startForegroundService(intent)
+            bindToService()
+            currentStatus = "connecting"
+            sendEvent("onVPNStateChanged", Arguments.createMap().apply {
+                putString("status", "connecting")
+            })
+            promise.resolve(null)
+        } catch (e: Exception) {
+            promise.reject("VPN_START_ERROR", e.message, e)
         }
-        reactApplicationContext.startForegroundService(intent)
-        bindToService()
-        currentStatus = "connecting"
-        sendEvent("onVPNStateChanged", Arguments.createMap().apply {
-            putString("status", "connecting")
-        })
-        promise.resolve(null)
     }
 
     @ReactMethod
@@ -177,6 +183,10 @@ class VPNModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMod
     }
 
     override fun onCatalystInstanceDestroy() {
+        reactApplicationContext.removeActivityEventListener(this)
+        pendingPromise?.reject("MODULE_DESTROYED", "VPNModule was destroyed")
+        pendingPromise = null
+        pendingConfig = null
         if (receiverRegistered) {
             try {
                 reactApplicationContext.unregisterReceiver(eventReceiver)
